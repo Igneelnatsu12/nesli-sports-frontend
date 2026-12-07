@@ -9,6 +9,25 @@ type Booking = {
   verified_at: string | null; created_at: string
 }
 const BUCKET='payment-receipts', DEFAULT_COURTS=2
+let cachedAdminEmailMap:Record<string,string>|null=null
+let adminEmailMapRequest:Promise<Record<string,string>>|null=null
+const loadAdminEmailMap=async()=>{
+  if(cachedAdminEmailMap)return cachedAdminEmailMap
+  if(!adminEmailMapRequest){
+    adminEmailMapRequest=(async()=>{
+      const {data,error}=await supabase.from('admin_users').select('*')
+      if(error){console.warn('Admin email lookup unavailable',error.message);return {}}
+      const map:Record<string,string>={}
+      for(const row of (data||[]) as Record<string,any>[]){
+        const id=row.user_id||row.auth_user_id||row.auth_uid||row.id
+        if(typeof id==='string'&&typeof row.email==='string'&&/^[0-9a-f]{8}-/i.test(id))map[id]=row.email
+      }
+      cachedAdminEmailMap=map
+      return map
+    })().catch(error=>{console.warn('Admin email lookup failed',error);return {}}).finally(()=>{adminEmailMapRequest=null})
+  }
+  return adminEmailMapRequest
+}
 const isoLocal=(d:Date)=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 const fmtDate=(d:string)=>new Date(`${d}T12:00:00`).toLocaleDateString('en-PH',{weekday:'long',year:'numeric',month:'long',day:'numeric'})
 const fmtTime=(s:string)=>{const [h,m]=s.slice(0,5).split(':').map(Number);const hour=h%12||12;return `${hour}${m?`:${String(m).padStart(2,'0')}`:''}${h>=12?'PM':'AM'}`}
@@ -26,7 +45,7 @@ export default function AdminPortal({onClose=()=>{}}:{onClose?:()=>void}){
  const [newPassword,setNewPassword]=useState(''),[confirmPassword,setConfirmPassword]=useState(''),[passwordUpdating,setPasswordUpdating]=useState(false),[passwordMessage,setPasswordMessage]=useState('')
  const [bookings,setBookings]=useState<Booking[]>([]),[date,setDate]=useState(isoLocal(new Date()))
  const courtCount=DEFAULT_COURTS
- const [receiptUrls,setReceiptUrls]=useState<Record<string,string>>({}),[activeReceipt,setActiveReceipt]=useState<string|null>(null),[paidTotals,setPaidTotals]=useState<Record<string,string>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[bookingSources,setBookingSources]=useState<Record<string,'WEBSITE'|'ADMIN'|'REBOOKED'>>({}),[auditInfo,setAuditInfo]=useState<Record<string,{created?:string,confirmed?:string,rebooked?:string,cancelled?:string,rejected?:string}>>({})
+ const [receiptUrls,setReceiptUrls]=useState<Record<string,string>>({}),[activeReceipt,setActiveReceipt]=useState<string|null>(null),[activeReceiptIsImage,setActiveReceiptIsImage]=useState(false),[paidTotals,setPaidTotals]=useState<Record<string,string>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[bookingSources,setBookingSources]=useState<Record<string,'WEBSITE'|'ADMIN'|'REBOOKED'>>({}),[auditInfo,setAuditInfo]=useState<Record<string,{created?:string,confirmed?:string,rebooked?:string,cancelled?:string,rejected?:string}>>({})
  const [showAdminBooking,setShowAdminBooking]=useState(false),[adminName,setAdminName]=useState(''),[adminDate,setAdminDate]=useState(isoLocal(new Date())),[adminSelectedSlots,setAdminSelectedSlots]=useState<string[]>([])
  const [rebookGroup,setRebookGroup]=useState<Booking[]|null>(null),[selectedRebookIds,setSelectedRebookIds]=useState<string[]>([]),[rebookDate,setRebookDate]=useState(''),[rebookCourt,setRebookCourt]=useState('1'),[rebookSlots,setRebookSlots]=useState<string[]>([]),[copiedPhone,setCopiedPhone]=useState('')
  useEffect(()=>{supabase.auth.getSession().then(({data})=>setSession(data.session))},[])
@@ -35,59 +54,57 @@ export default function AdminPortal({onClose=()=>{}}:{onClose?:()=>void}){
  const checkAdmin=async(userEmail:string)=>{const {data,error}=await supabase.from('admin_users').select('email').eq('email',userEmail).maybeSingle();if(error){setError(error.message);setAuthorized(false);return}setAuthorized(!!data);if(!data)setError('This account is not listed in admin_users.')}
   const loadBookings=async()=>{
     setLoading(true);setError('')
-    const {data,error}=await supabase.from('bookings').select('*').order('booking_date',{ascending:false}).order('start_time',{ascending:true})
-    if(error){setError(error.message);setLoading(false);return}
-    const rows=(data||[]) as Booking[];setBookings(rows)
-    const ids=rows.map(b=>b.id)
-    const sourceMap:Record<string,'WEBSITE'|'ADMIN'|'REBOOKED'>={}
-    const auditMap:Record<string,{created?:string,confirmed?:string,rebooked?:string,cancelled?:string,rejected?:string}>={}
-    // Read the existing audit trail. No new booking columns or SQL migration required.
-    const {data:logs,error:logError}=ids.length
-      ?await supabase.from('booking_status_logs').select('booking_id,previous_status,new_status,changed_by,notes,created_at').in('booking_id',ids).order('created_at',{ascending:true})
-      :{data:[],error:null}
-    if(logError)console.warn('Could not load booking audit history',logError.message)
-    // The admin_users table may already include an auth UUID. Match only if present.
-    // Supabase auth.users cannot safely be queried directly by the browser.
-    const {data:adminRows,error:adminsError}=await supabase.from('admin_users').select('*')
-    if(adminsError)console.warn('Admin email lookup unavailable',adminsError.message)
-    const emailsById:Record<string,string>={}
-    for(const a of (adminRows||[]) as Record<string,any>[]){
-      const id=a.user_id||a.auth_user_id||a.auth_uid||a.id
-      if(typeof id==='string'&&typeof a.email==='string'&&/^[0-9a-f]{8}-/i.test(id))emailsById[id]=a.email
-    }
-    if(session?.user?.id&&session?.user?.email)emailsById[session.user.id]=session.user.email
-    const actor=(id:string|null|undefined)=>id?(emailsById[id]||`Admin ID: ${id.slice(0,8)}…`):undefined
-    const logRows=(logs||[]) as {booking_id:string,previous_status:string|null,new_status:string,changed_by:string|null,notes:string|null,created_at:string}[]
-    for(const g of grouped(rows)){
-      const groupLogs=logRows.filter(l=>g.items.some(b=>b.id===l.booking_id))
-      const rebooks=groupLogs.filter(l=>/REBOOKED/i.test(l.notes||''))
-      const createdByAdmin=g.items.some(b=>/created by admin/i.test(b.admin_notes||'')||(b.payment_method==='pay_at_venue'&&!b.receipt_path&&!b.phone_number&&!!b.verified_by))
-      sourceMap[g.key]=rebooks.length?'REBOOKED':createdByAdmin?'ADMIN':'WEBSITE'
-      const last=(arr:typeof groupLogs)=>arr.length?arr[arr.length-1]:undefined
-      const confirmedLog=last(groupLogs.filter(l=>l.new_status==='confirmed'&&l.previous_status!=='confirmed'))
-      const cancelledLog=last(groupLogs.filter(l=>l.new_status==='cancelled'&&l.previous_status!=='cancelled'))
-      const rejectedLog=last(groupLogs.filter(l=>l.new_status==='rejected'&&l.previous_status!=='rejected'))
-      auditMap[g.key]={
-        created:createdByAdmin?actor(g.items.find(b=>b.verified_by)?.verified_by):undefined,
-        confirmed:actor(confirmedLog?.changed_by)||(createdByAdmin?actor(g.items.find(b=>b.verified_by)?.verified_by):undefined),
-        rebooked:actor(last(rebooks)?.changed_by),
-        cancelled:actor(cancelledLog?.changed_by),
-        rejected:actor(rejectedLog?.changed_by)
+    try{
+      const {data,error}=await supabase.from('bookings').select('*').order('booking_date',{ascending:false}).order('start_time',{ascending:true})
+      if(error)throw error
+      const rows=(data||[]) as Booking[]
+      setBookings(rows)
+      const ids=rows.map(b=>b.id)
+      const [logResult,adminEmailMap]=await Promise.all([
+        ids.length
+          ?supabase.from('booking_status_logs').select('booking_id,previous_status,new_status,changed_by,notes,created_at').in('booking_id',ids).order('created_at',{ascending:true})
+          :Promise.resolve({data:[],error:null} as any),
+        loadAdminEmailMap()
+      ])
+      if(logResult.error)console.warn('Could not load booking audit history',logResult.error.message)
+      const emailsById={...adminEmailMap}
+      if(session?.user?.id&&session?.user?.email)emailsById[session.user.id]=session.user.email
+      const actor=(id:string|null|undefined)=>id?(emailsById[id]||`Admin ID: ${id.slice(0,8)}…`):undefined
+      const logRows=(logResult.data||[]) as {booking_id:string,previous_status:string|null,new_status:string,changed_by:string|null,notes:string|null,created_at:string}[]
+      const logsByBooking=new Map<string,typeof logRows>()
+      for(const log of logRows){const bucket=logsByBooking.get(log.booking_id)||[];bucket.push(log);logsByBooking.set(log.booking_id,bucket)}
+      const sourceMap:Record<string,'WEBSITE'|'ADMIN'|'REBOOKED'>={}
+      const auditMap:Record<string,{created?:string,confirmed?:string,rebooked?:string,cancelled?:string,rejected?:string}>={}
+      const groups=grouped(rows)
+      for(const g of groups){
+        const groupLogs=g.items.flatMap(b=>logsByBooking.get(b.id)||[]).sort((a,b)=>a.created_at.localeCompare(b.created_at))
+        const rebooks=groupLogs.filter(l=>/REBOOKED/i.test(l.notes||''))
+        const createdByAdmin=g.items.some(b=>/created by admin/i.test(b.admin_notes||'')||(b.payment_method==='pay_at_venue'&&!b.receipt_path&&!b.phone_number&&!!b.verified_by))
+        sourceMap[g.key]=rebooks.length?'REBOOKED':createdByAdmin?'ADMIN':'WEBSITE'
+        const last=(arr:typeof groupLogs)=>arr.length?arr[arr.length-1]:undefined
+        const confirmedLog=last(groupLogs.filter(l=>l.new_status==='confirmed'&&l.previous_status!=='confirmed'))
+        const cancelledLog=last(groupLogs.filter(l=>l.new_status==='cancelled'&&l.previous_status!=='cancelled'))
+        const rejectedLog=last(groupLogs.filter(l=>l.new_status==='rejected'&&l.previous_status!=='rejected'))
+        auditMap[g.key]={
+          created:createdByAdmin?actor(g.items.find(b=>b.verified_by)?.verified_by):undefined,
+          confirmed:actor(confirmedLog?.changed_by)||(createdByAdmin?actor(g.items.find(b=>b.verified_by)?.verified_by):undefined),
+          rebooked:actor(last(rebooks)?.changed_by),
+          cancelled:actor(cancelledLog?.changed_by),
+          rejected:actor(rejectedLog?.changed_by)
+        }
       }
-    }
-    const totals:Record<string,string>={},notesMap:Record<string,string>={},urls:Record<string,string>={}
-    for(const g of grouped(rows)){
-      totals[g.key]=String(g.items.reduce((sum,b)=>sum+Number(b.amount_paid||0),0));notesMap[g.key]=g.items[0].admin_notes||''
-      const path=g.items.find(b=>b.receipt_path)?.receipt_path
-      if(path){const {data:signed,error:sErr}=await supabase.storage.from(BUCKET).createSignedUrl(path,3600);if(signed?.signedUrl)urls[g.key]=signed.signedUrl;else if(sErr)console.warn('Receipt signing failed',sErr)}
-    }
-    setBookingSources(sourceMap);setAuditInfo(auditMap);setPaidTotals(totals);setNotes(notesMap);setReceiptUrls(urls);setLoading(false)
+      const totals:Record<string,string>={},notesMap:Record<string,string>={}
+      for(const g of groups){totals[g.key]=String(g.items.reduce((sum,b)=>sum+Number(b.amount_paid||0),0));notesMap[g.key]=g.items[0].admin_notes||''}
+      // Receipt URLs are generated only when an admin opens a receipt.
+      // This keeps page loading independent of Storage latency and booking count.
+      setBookingSources(sourceMap);setAuditInfo(auditMap);setPaidTotals(totals);setNotes(notesMap)
+    }catch(e:any){setError(e?.message||'Unable to load reservations.')}finally{setLoading(false)}
   }
  const login=async(e:React.FormEvent)=>{e.preventDefault();setLoading(true);setError('');const {data,error}=await supabase.auth.signInWithPassword({email,password});if(error){setError(error.message);setLoading(false);return}setSession(data.session);setLoading(false)}
  const changePasswordFromLogin=async(e:React.FormEvent)=>{e.preventDefault();setPasswordMessage('');if(!email.trim()){setPasswordMessage('Enter your admin email first.');return}if(currentPassword.length<1){setPasswordMessage('Enter your current password.');return}if(newPassword.length<6){setPasswordMessage('New password must be at least 6 characters.');return}if(newPassword!==confirmPassword){setPasswordMessage('New passwords do not match.');return}setPasswordUpdating(true);const {error:signInError}=await supabase.auth.signInWithPassword({email:email.trim(),password:currentPassword});if(signInError){setPasswordMessage('Current password is incorrect.');setPasswordUpdating(false);return}const {data:admin,error:adminError}=await supabase.from('admin_users').select('email').eq('email',email.trim()).maybeSingle();if(adminError||!admin){await supabase.auth.signOut();setPasswordMessage('This account is not authorized as an admin.');setPasswordUpdating(false);return}const {error:updateError}=await supabase.auth.updateUser({password:newPassword});if(updateError){setPasswordMessage(updateError.message);setPasswordUpdating(false);return}await supabase.auth.signOut();setSession(null);setAuthorized(false);setPassword('');setCurrentPassword('');setNewPassword('');setConfirmPassword('');setPasswordMessage('Password updated successfully. Please sign in with your new password.');setPasswordUpdating(false)}
  const logout=async()=>{await supabase.auth.signOut();setSession(null);setAuthorized(false);setBookings([])}
  const copyPhone=async(phone:string|null)=>{if(!phone)return;try{await navigator.clipboard.writeText(phone);setCopiedPhone(phone);window.setTimeout(()=>setCopiedPhone(''),1800)}catch{setError('Could not copy phone number. Please copy it manually.')}}
- const viewGroupReceipt=async(groupKeyValue:string)=>{const group=grouped(bookings).find(g=>g.key===groupKeyValue);const path=group?.items.find(b=>b.receipt_path)?.receipt_path;if(!path){setError('No payment receipt is attached to this reservation.');return}const popup=window.open('about:blank','_blank');if(!popup){setError('Please allow pop-ups to view the receipt.');return}try{const {data,error}=await supabase.storage.from(BUCKET).createSignedUrl(path,3600);if(error||!data?.signedUrl)throw error||new Error('Could not create a receipt link.');setReceiptUrls(prev=>({...prev,[groupKeyValue]:data.signedUrl}));popup.location.href=data.signedUrl}catch(e:any){popup.close();setError(e?.message||'Unable to open payment receipt.')}}
+ const viewGroupReceipt=async(groupKeyValue:string)=>{const group=grouped(bookings).find(g=>g.key===groupKeyValue);const path=group?.items.find(b=>b.receipt_path)?.receipt_path;if(!path){setError('No payment receipt is attached to this reservation.');return}const isImage=/\.(png|jpe?g|webp|gif|bmp|avif)(\?|$)/i.test(path);setActiveReceiptIsImage(isImage);const cached=receiptUrls[groupKeyValue];if(cached){setActiveReceipt(cached);return}try{const {data,error}=await supabase.storage.from(BUCKET).createSignedUrl(path,3600);if(error||!data?.signedUrl)throw error||new Error('Could not create a receipt preview.');setReceiptUrls(prev=>({...prev,[groupKeyValue]:data.signedUrl}));setActiveReceipt(data.signedUrl)}catch(e:any){setError(e?.message||'Unable to preview payment receipt.')}}
 
  const updateGroupStatus=async(items:Booking[],status:'confirmed'|'rejected'|'cancelled',note:string)=>{for(const b of items){const {error}=await supabase.from('bookings').update({status,verified_by:session.user.id,verified_at:new Date().toISOString(),admin_notes:note||b.admin_notes}).eq('id',b.id);if(error)throw error;const {error:logError}=await supabase.from('booking_status_logs').insert({booking_id:b.id,previous_status:b.status,new_status:status,changed_by:session.user.id,notes:note||null});if(logError)console.warn('Status log insert failed',logError)}}
  const confirmGroup=async(items:Booking[])=>{try{const key=groupKey(items[0]),total=Number(paidTotals[key]??items.reduce((s,b)=>s+Number(b.amount_paid||0),0));if(!Number.isFinite(total)||total<0)throw new Error('Enter a valid total amount paid.');const due=items.reduce((s,b)=>s+Number(b.amount_due||0),0);let remaining=total;for(let i=0;i<items.length;i++){const b=items[i],share=i===items.length-1?remaining:(due?total*Number(b.amount_due||0)/due:total/items.length);remaining-=share;const old=Number(b.amount_paid||0);const {error}=await supabase.from('bookings').update({amount_paid:share,admin_notes:notes[key]||null}).eq('id',b.id);if(error)throw error;if(share!==old){const {error:logError}=await supabase.from('payment_adjustment_logs').insert({booking_id:b.id,previous_amount:old,new_amount:share,adjusted_by:session.user.id,reason:notes[key]||'Adjusted during verification'});if(logError)console.warn(logError)}}await updateGroupStatus(items,'confirmed',notes[key]||'Confirmed by admin');await loadBookings()}catch(e:any){setError(e.message||'Could not confirm reservation')}}
@@ -137,7 +154,7 @@ export default function AdminPortal({onClose=()=>{}}:{onClose?:()=>void}){
   <section className="admin-controls" style={{display:'flex',gap:12,alignItems:'center',flexWrap:'wrap',marginBottom:16}}>{(tab==='courtview'||tab==='history')&&<div style={{display:'flex',gap:6,alignItems:'center',flexWrap:'wrap',marginLeft:'auto'}} className="admin-date-controls"><button style={btn()} onClick={()=>shiftDate(-1)}>‹</button><input type="date" value={date} onChange={e=>setDate(e.target.value)} style={{...input,width:'auto'}}/><button style={btn()} onClick={()=>shiftDate(1)}>›</button><button style={btn()} onClick={()=>setDate(isoLocal(new Date()))}>Today</button></div>}</section>
   {loading&&<p>Loading reservations…</p>}
   {tab==='pending'&&<div style={{display:'grid',gap:9}}>{pendingGroups.length===0&&<p>No pending reservations.</p>}{pendingGroups.map(g=>{
-    const first=g.items[0],totalDue=g.items.reduce((sum,b)=>sum+Number(b.amount_due||0),0),totalPaid=g.items.reduce((sum,b)=>sum+Number(b.amount_paid||0),0),receipt=receiptUrls[g.key],path=g.items.find(b=>b.receipt_path)?.receipt_path,source=bookingSources[g.key]||(/created by admin/i.test(first.admin_notes||'')?'ADMIN':'WEBSITE')
+    const first=g.items[0],totalDue=g.items.reduce((sum,b)=>sum+Number(b.amount_due||0),0),totalPaid=g.items.reduce((sum,b)=>sum+Number(b.amount_paid||0),0),path=g.items.find(b=>b.receipt_path)?.receipt_path,source=bookingSources[g.key]||(/created by admin/i.test(first.admin_notes||'')?'ADMIN':'WEBSITE')
     return <article key={g.key} className="reservation-history-card" style={{background:'#fff',border:'1px solid #dbe4ef',borderLeft:'4px solid #d97706',borderRadius:11,padding:11,boxShadow:'0 2px 7px rgba(15,40,75,.04)'}}>
       <div style={{display:'flex',justifyContent:'space-between',gap:9,alignItems:'flex-start',flexWrap:'wrap'}}>
         <div style={{minWidth:0,flex:1}}>
@@ -159,7 +176,7 @@ export default function AdminPortal({onClose=()=>{}}:{onClose?:()=>void}){
         <label style={{background:'#f8fafc',borderRadius:7,padding:'6px 9px',fontSize:10,color:'#64748b'}}>Total Paid<input aria-label="Total amount paid" type="number" min="0" step="0.01" value={paidTotals[g.key]??totalPaid} onChange={e=>setPaidTotals(p=>({...p,[g.key]:e.target.value}))} style={{...input,width:'100%',padding:'5px 7px',marginTop:3,fontSize:13,fontWeight:700}}/></label>
       </div>
       <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap',marginTop:8}}>
-        {path&&(receipt?<button type="button" onClick={()=>setActiveReceipt(receipt)} style={{border:0,background:'transparent',padding:0,fontSize:11,fontWeight:700,color:'#2563eb',textDecoration:'underline',cursor:'pointer'}}>View payment receipt</button>:<span style={{fontSize:11,color:'#b91c1c'}}>Receipt unavailable</span>)}
+        {path&&<button type="button" onClick={()=>viewGroupReceipt(g.key)} style={{border:0,background:'transparent',padding:0,fontSize:11,fontWeight:700,color:'#2563eb',textDecoration:'underline',cursor:'pointer'}}>View payment receipt</button>}
       </div>
       <div style={{display:'flex',gap:7,flexWrap:'wrap',marginTop:9}}><button style={btn(true,{background:'#059669',padding:'7px 11px',fontSize:12})} onClick={()=>confirmGroup(g.items)}>✓ Confirm</button><button style={btn(false,{color:'#dc2626',padding:'7px 11px',fontSize:12})} onClick={()=>rejectGroup(g.items)}>Reject Receipt</button></div>
     </article>
@@ -203,7 +220,7 @@ export default function AdminPortal({onClose=()=>{}}:{onClose?:()=>void}){
     </article>
   })}</div>}
  </div>
- {activeReceipt&&<div role="dialog" aria-modal="true" aria-label="Payment receipt" onClick={()=>setActiveReceipt(null)} style={{position:'fixed',inset:0,zIndex:1200,background:'rgba(15,23,42,.72)',display:'grid',placeItems:'center',padding:16}}><div onClick={e=>e.stopPropagation()} style={{background:'#fff',borderRadius:14,width:'min(900px,100%)',height:'min(88vh,760px)',display:'flex',flexDirection:'column',overflow:'hidden',boxShadow:'0 20px 60px rgba(0,0,0,.3)'}}><div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,padding:'10px 14px',borderBottom:'1px solid #e2e8f0'}}><strong>Payment Receipt</strong><button type="button" onClick={()=>setActiveReceipt(null)} style={btn(false,{padding:'6px 10px'})}>✕ Close</button></div><iframe title="Payment receipt preview" src={activeReceipt} style={{border:0,width:'100%',height:'100%',background:'#f8fafc'}}/></div></div>}
+ {activeReceipt&&<div role="dialog" aria-modal="true" aria-label="Payment receipt" onClick={()=>setActiveReceipt(null)} style={{position:'fixed',inset:0,zIndex:1200,background:'rgba(15,23,42,.72)',display:'grid',placeItems:'center',padding:10}}><div onClick={e=>e.stopPropagation()} style={{background:'#fff',borderRadius:14,width:'min(900px,100%)',height:'min(82vh,760px)',maxHeight:'82dvh',display:'flex',flexDirection:'column',overflow:'hidden',boxShadow:'0 20px 60px rgba(0,0,0,.3)'}}><div style={{flex:'0 0 auto',display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,padding:'10px 14px',borderBottom:'1px solid #e2e8f0'}}><strong>Payment Receipt</strong><button type="button" onClick={()=>setActiveReceipt(null)} style={btn(false,{padding:'6px 10px'})}>✕ Close</button></div><div style={{flex:1,minHeight:0,overflow:'auto',display:'flex',alignItems:'center',justifyContent:'center',background:'#f8fafc',padding:8}}>{activeReceiptIsImage?<img src={activeReceipt} alt="Payment receipt" style={{display:'block',maxWidth:'100%',maxHeight:'100%',width:'auto',height:'auto',objectFit:'contain',margin:'auto'}}/>:<iframe title="Payment receipt preview" src={activeReceipt} style={{border:0,width:'100%',height:'100%',minHeight:0,background:'#fff'}}/>}</div></div></div>}
  {showAdminBooking&&<div style={{position:'fixed',inset:0,zIndex:1100,background:'rgba(0,0,0,.5)',display:'grid',placeItems:'center',padding:16}}><div className="admin-booking-modal" style={{background:'white',padding:22,borderRadius:16,width:'min(1000px,100%)',maxHeight:'92vh',overflowY:'auto',boxShadow:'0 20px 60px rgba(0,0,0,.2)'}}><div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center',flexWrap:'wrap'}}><div><h2 style={{margin:'0 0 4px'}}>Admin Booking</h2><p style={{color:'#64748b',margin:0}}>Select multiple available court slots to create a confirmed reservation without payment receipt or phone number.</p></div><button type="button" style={btn()} onClick={()=>setShowAdminBooking(false)}>✕ Close</button></div><form onSubmit={async e=>{e.preventDefault();if(!adminName.trim()){setError('Enter the booker name.');return}if(adminSelectedSlots.length===0){setError('Select at least one available slot.');return}const collision=adminSelectedSlots.some(key=>{const [court,start]=key.split('|');return bookings.some(b=>b.booking_date===adminDate&&b.court_number===Number(court)&&['pending','confirmed'].includes(b.status)&&b.start_time.slice(0,5)===start)});if(collision){setError('One or more selected slots are no longer available. Refresh and select again.');return}const groupId=crypto.randomUUID();const rows=adminSelectedSlots.map(key=>{const [court,start]=key.split('|');const slot=slots.find(s=>s.start===start)!;return {booking_group_id:groupId,booking_date:adminDate,court_number:Number(court),start_time:`${slot.start}:00`,end_time:`${slot.end}:00`,booker_name:adminName.trim(),phone_number:null,receipt_path:null,amount_due:0,amount_paid:0,status:'confirmed',payment_method:'pay_at_venue',admin_notes:'Created by admin',verified_by:session.user.id,verified_at:new Date().toISOString()}});const {error}=await supabase.from('bookings').insert(rows);if(error){setError(error.message);return}setShowAdminBooking(false);setAdminName('');setAdminSelectedSlots([]);await loadBookings()}} style={{display:'grid',gap:12,marginTop:16}}><div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(220px,1fr))',gap:12}}><input required placeholder="Booker name" value={adminName} onChange={e=>setAdminName(e.target.value)} style={input}/><input type="date" required value={adminDate} onChange={e=>{setAdminDate(e.target.value);setAdminSelectedSlots([])}} style={input}/></div><div style={{overflowX:'auto',border:'1px solid #dbe4ef',borderRadius:12}}><table className="admin-court-table" style={{borderCollapse:'collapse',minWidth:0,width:'100%',tableLayout:'fixed'}}><thead><tr><th style={{width:'27%',padding:6,textAlign:'left',background:'#e2e8f0',fontSize:12}}>Time</th>{courts.map(c=><th key={c} style={{width:`${73/Math.max(courtCount,1)}%`,padding:6,background:'#e2e8f0',fontSize:12}}>Court {c}</th>)}</tr></thead><tbody>{slots.map(slot=><tr key={slot.start}><td style={{padding:4,border:'1px solid #e2e8f0',whiteSpace:'nowrap',fontSize:11,fontWeight:600}}>{range(slot.start,slot.end)}</td>{courts.map(c=>{const key=`${c}|${slot.start}`,booked=bookings.some(b=>b.booking_date===adminDate&&b.court_number===c&&b.start_time.slice(0,5)===slot.start&&['pending','confirmed'].includes(b.status)),past=pastCutoff(adminDate,slot.start),selected=adminSelectedSlots.includes(key),disabled=booked||past;return <td key={c} style={{padding:3,border:'1px solid #e2e8f0',minWidth:0}}><button type="button" disabled={disabled} onClick={()=>setAdminSelectedSlots(prev=>selected?prev.filter(x=>x!==key):[...prev,key])} style={{width:'100%',minHeight:28,borderRadius:5,border:'1px solid '+(selected?'#2563eb':'transparent'),padding:'4px 2px',fontSize:10,lineHeight:1.2,background:selected?'#dbeafe':past?'#e2e8f0':booked?'#fee2e2':'#dcfce7',color:selected?'#1d4ed8':past?'#64748b':booked?'#991b1b':'#166534',fontWeight:700,cursor:disabled?'not-allowed':'pointer',overflowWrap:'anywhere'}}>{past?'Past':booked?'Booked':selected?'Selected':'Available'}</button></td>})}</tr>)}</tbody></table></div><div style={{background:'#eff6ff',padding:12,borderRadius:9}}><strong>{adminSelectedSlots.length} slot(s) selected</strong><div style={{marginTop:5,color:'#334155'}}>{adminSelectedSlots.map(key=>{const [c,start]=key.split('|'),slot=slots.find(s=>s.start===start);return `Court ${c} ${slot?range(slot.start,slot.end):start}`}).join(' · ')||'Select available court slots above.'}</div></div><div style={{display:'flex',gap:8,flexWrap:'wrap'}}><button type="submit" style={btn(true)}>Create Confirmed Booking</button><button type="button" style={btn()} onClick={()=>{setShowAdminBooking(false);setAdminSelectedSlots([])}}>Cancel</button></div></form></div></div>}
  {rebookGroup&&<div style={{position:'fixed',inset:0,zIndex:1100,background:'rgba(0,0,0,.5)',display:'grid',placeItems:'center',padding:16}}>
     <div style={{background:'white',padding:22,borderRadius:16,width:'min(760px,100%)',maxHeight:'90vh',overflowY:'auto',boxShadow:'0 20px 60px rgba(0,0,0,.2)'}}>
